@@ -81,6 +81,16 @@ powershell -ExecutionPolicy Bypass -File .\guet_drcom.ps1 auto
 
 > 若已设为允许本地脚本（`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`），可直接 `.\guet_drcom.ps1 login`。
 
+#### Windows 自动重连
+
+已有配置时，在脚本目录运行 `.\guet_drcom.bat auto` 即可更新原有计划任务，继续使用现有账号配置。
+
+- **后台无窗运行。** `auto` 使用系统自带的 .NET Framework 编译器生成启动器。任务计划程序运行启动器，由它通过 `CREATE_NO_WINDOW` 创建 PowerShell 进程。支持 Windows PowerShell 5.1 和 PowerShell 7，无需 VBScript。
+- **唤醒或联网后检查。** Windows 从睡眠（包括现代待机）恢复或连接到网络后，任务等待约 10 秒再执行 `check`。每分钟的检查继续兜底。任务在当前用户登录期间运行，`WakeToRun` 已关闭，电脑睡眠时不会被这项任务主动唤醒。
+- **按触发来源记录日志。** 默认日志 `guet_drcom.log` 使用 `[睡眠唤醒]` 和 `[网络恢复]` 标记事件触发的检查，并记录 Windows 事件 ID 和检查结果。多个触发会排队执行，同一事件也可能留下多次检查记录。每分钟的例行检查在会话在线时保持静默。
+
+已在 Windows 实机验证 S3 睡眠唤醒和以太网断开后恢复，两种情况均写入日志并确认校园网会话在线。
+
 ---
 
 ## 命令一览
@@ -90,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File .\guet_drcom.ps1 auto
 | `init` | 交互式录入学号、密码、运营商，生成配置文件 |
 | `login` | 注销旧会话后重新登录 |
 | `logout` | 单独注销 |
-| `auto` | 注册定时任务，每分钟检测掉线并自动重连 |
+| `auto` | 启用每分钟检测与自动重连，Windows 还会在唤醒和联网后检查 |
 | `disable` | 移除自动重连任务 |
 | `check` | 检测是否在线，掉线则自动登录（供定时任务调用） |
 | `help` | 显示帮助与当前状态 |
@@ -113,15 +123,13 @@ powershell -ExecutionPolicy Bypass -File .\guet_drcom.ps1 auto
 
 > **安全提示**：bash 版密码以明文存在 `.env`，务必 `chmod 600` 限本人访问；Windows 版用 DPAPI 加密，配置文件绑定本机当前用户，换用户或换电脑需重新 `init`。
 
-> 提示：Windows 版计划任务经 `wscript.exe` 隐藏启动，部分杀毒软件可能拦截；若 `auto` 启用后日志长期无新内容，可检查安全软件是否拦截了 `wscript.exe` 或删除了 `guet_drcom_hidden.vbs`。
-
 ## 环境变量（可选）
 
 以下变量可覆盖默认值，两平台一致：
 
 `SERVER_IP`、`STATUS_URL`、`LOGIN_URL`、`LOGOUT_URL`、`LOGOUT_DELAY`、`DRY_RUN`、`AUTO_LOG`、`GUET_DRCOM_ENV`（配置文件路径），以及 `INTERFACE`/`CLIENT_IP`/`CLIENT_IPV6`/`CLIENT_MAC`（手动指定网络信息）。
 
-`LOGOUT_DELAY` 默认值为 **16 秒**。该等待发生在 logout 请求之后、login 请求之前；自动检测频率仍为每分钟一次，并由互斥机制避免任务重叠。
+`LOGOUT_DELAY` 默认值为 **16 秒**。该等待发生在 logout 请求之后、login 请求之前。自动检测由互斥机制避免任务重叠。
 
 ```powershell
 # 示例：只探测网络、不真正发请求

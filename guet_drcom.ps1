@@ -36,7 +36,9 @@ param(
     [string]$ConfigFile,
 
     # 供隐藏的计划任务将所有输出直接追加到日志，避免借助 cmd.exe 重定向
-    [string]$LogFile
+    [string]$LogFile,
+    # 计划任务从触发事件提取的 Windows 事件 ID
+    [int]$TriggerEventId
 )
 
 Set-StrictMode -Version Latest
@@ -66,7 +68,6 @@ $DryRun      = if ($env:DRY_RUN)      { $env:DRY_RUN }      else { '0' }
 $AutoLog     = if ($env:AUTO_LOG)     { $env:AUTO_LOG }     else { Join-Path $ScriptDir 'guet_drcom.log' }
 
 $TaskName = 'GUET_DrCOM_AutoReconnect'
-$HiddenLauncher = Join-Path $ScriptDir 'guet_drcom_hidden.vbs'
 
 $sha1 = [System.Security.Cryptography.SHA1]::Create()
 try {
@@ -236,7 +237,7 @@ function Show-Usage {
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'init', $Reset, '初始化账号、密码和运营商')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'login', $Reset, '注销旧会话后重新登录')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'logout', $Reset, '单独测试注销功能')
-    Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'auto', $Reset, '启用每分钟自动检测与重连')
+    Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'auto', $Reset, '启用唤醒、联网及每分钟自动检测与重连')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'disable', $Reset, '关闭自动检测与重连')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'help', $Reset, '显示此帮助')
 
@@ -590,6 +591,15 @@ function Invoke-Login {
 }
 
 function Invoke-Check {
+    $triggerReason = switch ($TriggerEventId) {
+        { $_ -in 1, 507 } { '睡眠唤醒' }
+        10000 { '网络恢复' }
+    }
+    if ($triggerReason) {
+        $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Write-Host "[$timestamp] [$triggerReason] 开始检查校园网（Windows 事件 $TriggerEventId）。"
+    }
+
     $mutex = [System.Threading.Mutex]::new($false, $CheckMutexName)
     $lockAcquired = $false
 
@@ -635,7 +645,13 @@ function Invoke-Check {
             $online = $false
         }
 
-        if ($online) { return }
+        if ($online) {
+            if ($triggerReason) {
+                $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+                Write-Host "[$timestamp] [$triggerReason] 校园网会话在线。"
+            }
+            return
+        }
 
         $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         Write-Host "[$timestamp] 未检测到`"注销页`"，开始重新登录。"
@@ -648,92 +664,180 @@ function Invoke-Check {
     }
 }
 
+function Install-AutoLauncher {
+    # GUI 子系统不分配控制台，CreateNoWindow 为子进程设置 CREATE_NO_WINDOW。
+    $source = @'
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+
+internal static class GuetDrcomLauncher
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length < 4 || args.Length > 5)
+            return 2;
+
+        // Script, configuration and log paths cannot contain quotes on Windows.
+        string arguments = string.Format(
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{0}\" check -ConfigFile \"{1}\" -LogFile \"{2}\"",
+            args[1], args[2], args[3]);
+        int eventId;
+        if (args.Length == 5 && int.TryParse(args[4], out eventId) && eventId > 0)
+            arguments += " -TriggerEventId " + eventId.ToString(CultureInfo.InvariantCulture);
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = args[0],
+            Arguments = arguments,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        try
+        {
+            using (Process child = Process.Start(startInfo))
+            {
+                child.WaitForExit();
+                return child.ExitCode;
+            }
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                File.AppendAllText(args[3], string.Format("[{0:yyyy-MM-dd HH:mm:ss}] Launcher: {1}{2}",
+                    DateTime.Now, error.Message, Environment.NewLine));
+            }
+            catch (Exception) { /* Logging must not produce an unhandled launcher error. */ }
+            return 1;
+        }
+    }
+}
+'@
+
+    # 源码变化时使用新的文件名，重新启用 auto 不必覆盖正在运行的 EXE。
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [BitConverter]::ToString($hasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($source)))
+    } finally {
+        $hasher.Dispose()
+    }
+    $launcher = Join-Path $ScriptDir ('guet_drcom_hidden_{0}.exe' -f $hash.Replace('-', '').Substring(0, 16))
+    if (Test-Path -LiteralPath $launcher -PathType Leaf) { return $launcher }
+
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    }
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw '找不到 Windows .NET Framework 的 C# 编译器'
+    }
+
+    $tempBase = "$launcher.tmp.$([Guid]::NewGuid().ToString('N'))"
+    $tempSource = "$tempBase.cs"
+    $tempExe = "$tempBase.exe"
+    try {
+        [System.IO.File]::WriteAllText($tempSource, $source, [System.Text.Encoding]::ASCII)
+        $compilerOutput = & $compiler /nologo /target:winexe "/out:$tempExe" $tempSource 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($compilerOutput -join [Environment]::NewLine) }
+
+        Protect-File $tempExe
+        try {
+            [System.IO.File]::Move($tempExe, $launcher)
+        } catch [System.IO.IOException] {
+            if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tempSource, $tempExe -Force -ErrorAction SilentlyContinue
+    }
+    return $launcher
+}
+
 function Invoke-Auto {
-    if (-not (Test-Path -LiteralPath $ConfigFile)) {
+    if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
         Fail "找不到 $ConfigFile，请先运行 $ScriptName init"
     }
     if (-not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) {
         Fail '找不到计划任务相关命令（ScheduledTasks 模块），无法启用自动重连'
     }
 
-    # 准备日志文件并收紧权限
-    if (-not (Test-Path -LiteralPath $AutoLog)) {
-        New-Item -ItemType File -Path $AutoLog -Force | Out-Null
+    $configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigFile)
+    $logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AutoLog)
+    if (-not (Test-Path -LiteralPath $logPath)) {
+        New-Item -ItemType File -Path $logPath -Force | Out-Null
     }
-    Protect-File $AutoLog
+    Protect-File $logPath
 
-    # 使用当前 PowerShell 解释器（powershell.exe 或 pwsh.exe）
-    $psExe = (Get-Process -Id $PID).Path
-    if ([string]::IsNullOrEmpty($psExe)) { $psExe = 'powershell.exe' }
-
-    # powershell.exe 属于控制台程序，即使传入 -WindowStyle Hidden，也可能在读取参数前
-    # 短暂显示窗口。改由 GUI 子系统的 wscript.exe 启动，并用窗口样式 0 隐藏子进程。
-    $launcherContent = @'
-Option Explicit
-
-Dim args, shell, command, exitCode
-Set args = WScript.Arguments
-If args.Count <> 4 Then WScript.Quit 2
-
-command = QuoteArgument(args(0)) & _
-    " -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " & QuoteArgument(args(1)) & _
-    " check -ConfigFile " & QuoteArgument(args(2)) & _
-    " -LogFile " & QuoteArgument(args(3))
-
-Set shell = CreateObject("WScript.Shell")
-exitCode = shell.Run(command, 0, True)
-WScript.Quit exitCode
-
-Function QuoteArgument(ByVal value)
-    QuoteArgument = Chr(34) & value & Chr(34)
-End Function
-'@
-    $launcherTemp = "$HiddenLauncher.tmp.$PID"
+    $psName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+    $psExe = Join-Path $PSHOME $psName
     try {
-        [System.IO.File]::WriteAllText($launcherTemp, $launcherContent, [System.Text.Encoding]::ASCII)
-        Protect-File $launcherTemp
-        Move-Item -LiteralPath $launcherTemp -Destination $HiddenLauncher -Force
+        $launcher = Install-AutoLauncher
     } catch {
-        Fail "无法创建隐藏启动器 $HiddenLauncher：$($_.Exception.Message)"
-    } finally {
-        if (Test-Path -LiteralPath $launcherTemp) { Remove-Item -LiteralPath $launcherTemp -Force }
+        Fail "无法创建无窗口启动器：$($_.Exception.Message)"
     }
 
-    $wscriptExe = Join-Path $env:WINDIR 'System32\wscript.exe'
-    if (-not (Test-Path -LiteralPath $wscriptExe)) {
-        $wscriptCommand = Get-Command wscript.exe -ErrorAction SilentlyContinue
-        $wscriptExe = if ($wscriptCommand) { $wscriptCommand.Source } else { '' }
-    }
-    if ([string]::IsNullOrEmpty($wscriptExe)) {
-        Fail '找不到 wscript.exe，无法创建无窗口的自动重连任务'
-    }
-
-    # Windows 文件名本身不能包含双引号，因此逐项加引号即可安全传给 WScript。
-    $taskArgs = '//B //NoLogo "{0}" "{1}" "{2}" "{3}" "{4}"' -f $HiddenLauncher, $psExe, $ScriptPath, $ConfigFile, $AutoLog
-    $action  = New-ScheduledTaskAction -Execute $wscriptExe -Argument $taskArgs
-    # RepetitionDuration 用 10 年的长跨度；MaxValue 在部分 Windows 上会报参数越界
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
-        -RepetitionInterval (New-TimeSpan -Minutes 1) `
-        -RepetitionDuration (New-TimeSpan -Days 3650)
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable -MultipleInstances IgnoreNew
-    $principal = New-ScheduledTaskPrincipal `
-        -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
-        -LogonType Interactive -RunLevel Limited
+    $taskArgs = '"{0}" "{1}" "{2}" "{3}" "$(GuetTriggerEventId)"' -f $psExe, $ScriptPath, $configPath, $logPath
+    # Power-Troubleshooter 1 表示系统恢复，Kernel-Power 507 表示退出现代待机，
+    # NetworkProfile 10000 表示已连接到网络。三种事件都运行同一个 check。
+    $wakeSubscription = @'
+<QueryList>
+  <Query Id="0" Path="System">
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select>
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507]]</Select>
+  </Query>
+</QueryList>
+'@
+    $networkSubscription = @'
+<QueryList>
+  <Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational">
+    <Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10000]]</Select>
+  </Query>
+</QueryList>
+'@
 
     try {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+        $action = New-ScheduledTaskAction -Execute $launcher -Argument $taskArgs -WorkingDirectory $ScriptDir
+        # RepetitionDuration 用 10 年的长跨度；MaxValue 在部分 Windows 上会报参数越界。
+        $timerTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+            -RepetitionInterval (New-TimeSpan -Minutes 1) `
+            -RepetitionDuration (New-TimeSpan -Days 3650)
+        $taskNamespace = 'Root/Microsoft/Windows/TaskScheduler'
+        $eventValueClass = Get-CimClass -Namespace $taskNamespace -ClassName 'MSFT_TaskNamedValue'
+        $eventIdQuery = New-CimInstance -CimClass $eventValueClass -ClientOnly -Property @{
+            Name = 'GuetTriggerEventId'
+            Value = 'Event/System/EventID'
+        }
+        $eventTriggerClass = Get-CimClass -Namespace $taskNamespace -ClassName 'MSFT_TaskEventTrigger'
+        $triggers = @($timerTrigger)
+        foreach ($subscription in $wakeSubscription, $networkSubscription) {
+            $triggers += New-CimInstance -CimClass $eventTriggerClass -ClientOnly -Property @{
+                Enabled = $true
+                Subscription = $subscription
+                Delay = 'PT10S' # 给网卡和路由留出恢复时间。
+                ValueQueries = [Microsoft.Management.Infrastructure.CimInstance[]]@($eventIdQuery)
+            }
+        }
+        # 唤醒后的联网和定时检查可能重叠，依次执行以保留事件来源。
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -StartWhenAvailable -MultipleInstances Queue -WakeToRun:$false
+        $principal = New-ScheduledTaskPrincipal `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
+            -LogonType Interactive -RunLevel Limited
+
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers `
             -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
     } catch {
         Fail "注册计划任务失败（如为权限问题，请以管理员身份运行 PowerShell 重试）：$($_.Exception.Message)"
     }
 
     Write-Header '自动重连'
-    Write-Success '计划任务已启用，每分钟检查一次'
+    Write-Success '计划任务已启用，唤醒或联网后约 10 秒检查，并每分钟检查一次'
     Write-Value '任务名称' $TaskName
-    Write-Value '配置文件' $ConfigFile
-    Write-Value '日志文件' $AutoLog
-    Write-Value '运行方式' 'WScript 隐藏后台运行'
+    Write-Value '配置文件' $configPath
+    Write-Value '日志文件' $logPath
+    Write-Value '运行方式' '无窗口后台运行'
     Write-Value '查看任务' "Get-ScheduledTask -TaskName $TaskName"
 }
 
@@ -754,11 +858,13 @@ function Invoke-Disable {
         Fail "移除计划任务失败：$($_.Exception.Message)"
     }
 
-    if (Test-Path -LiteralPath $HiddenLauncher) {
+    $launchers = Get-ChildItem -LiteralPath $ScriptDir -Filter 'guet_drcom_hidden*' -File |
+        Where-Object { $_.Name -eq 'guet_drcom_hidden.vbs' -or $_.Name -match '^guet_drcom_hidden_[a-f0-9]{16}\.exe$' }
+    foreach ($launcher in $launchers) {
         try {
-            Remove-Item -LiteralPath $HiddenLauncher -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $launcher.FullName -Force -ErrorAction Stop
         } catch {
-            Write-Warn "计划任务已关闭，但无法删除隐藏启动器 $HiddenLauncher：$($_.Exception.Message)"
+            Write-Warn "计划任务已关闭，但无法删除启动器 $($launcher.FullName)：$($_.Exception.Message)"
         }
     }
 
