@@ -38,7 +38,8 @@ param(
     # 供隐藏的计划任务将所有输出直接追加到日志，避免借助 cmd.exe 重定向
     [string]$LogFile,
     # 计划任务从触发事件提取的 Windows 事件 ID
-    [int]$TriggerEventId
+    [int]$TriggerEventId,
+    [switch]$LogonCheck
 )
 
 Set-StrictMode -Version Latest
@@ -68,6 +69,7 @@ $DryRun      = if ($env:DRY_RUN)      { $env:DRY_RUN }      else { '0' }
 $AutoLog     = if ($env:AUTO_LOG)     { $env:AUTO_LOG }     else { Join-Path $ScriptDir 'guet_drcom.log' }
 
 $TaskName = 'GUET_DrCOM_AutoReconnect'
+$LogonTaskName = "${TaskName}_Logon"
 
 $sha1 = [System.Security.Cryptography.SHA1]::Create()
 try {
@@ -237,7 +239,7 @@ function Show-Usage {
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'init', $Reset, '初始化账号、密码和运营商')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'login', $Reset, '注销旧会话后重新登录')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'logout', $Reset, '单独测试注销功能')
-    Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'auto', $Reset, '启用唤醒、联网及每分钟自动检测与重连')
+    Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'auto', $Reset, '启用 Windows 登录、唤醒、联网及每分钟自动检测与重连')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'disable', $Reset, '关闭自动检测与重连')
     Write-Host ("  {0}{1,-9}{2} {3}" -f $Green, 'help', $Reset, '显示此帮助')
 
@@ -590,22 +592,75 @@ function Invoke-Login {
     Send-Login
 }
 
-function Invoke-Check {
-    $triggerReason = switch ($TriggerEventId) {
-        { $_ -in 1, 507 } { '睡眠唤醒' }
-        10000 { '网络恢复' }
-    }
-    if ($triggerReason) {
+function Invoke-CampusCheck {
+    param([string]$TriggerReason, [string]$TriggerDetail)
+
+    Assert-NoExtraArgs 'check'
+    if ($TriggerReason) {
         $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-        Write-Host "[$timestamp] [$triggerReason] 开始检查校园网（Windows 事件 $TriggerEventId）。"
+        Write-Host "[$timestamp] [$TriggerReason] 开始检查校园网（$TriggerDetail）。"
+    }
+
+    # 注册代码页编码提供程序（PowerShell 7 / .NET Core 需要，才能使用 GBK）
+    try {
+        [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+    } catch { }
+    $gbk = $null
+    try { $gbk = [System.Text.Encoding]::GetEncoding(936) } catch { }
+
+    $online = $false
+    try {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        # UseProxy=$false：状态检测同样须直连，避免代理返回非门户页面导致误判
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.UseProxy = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(8)
+        try {
+            $bytes = $client.GetByteArrayAsync($StatusUrl).GetAwaiter().GetResult()
+        } finally {
+            $client.Dispose()
+            $handler.Dispose()
+        }
+        $page = if ($gbk) { $gbk.GetString($bytes) } else { [System.Text.Encoding]::UTF8.GetString($bytes) }
+        if ($page -like '*注销页*') { $online = $true }
+    } catch {
+        $online = $false
+    }
+
+    if ($online) {
+        if ($TriggerReason) {
+            $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Write-Host "[$timestamp] [$TriggerReason] 校园网会话在线。"
+        }
+        return
+    }
+
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Write-Host "[$timestamp] 未检测到`"注销页`"，开始重新登录。"
+    Invoke-Login
+}
+
+function Invoke-Check {
+    if ($LogonCheck) {
+        $triggerReason = '开机自启动'
+        $triggerDetail = 'Windows 登录'
+    } else {
+        $triggerReason = switch ($TriggerEventId) {
+            { $_ -in 1, 507 } { '睡眠唤醒' }
+            10000 { '网络恢复' }
+        }
+        $triggerDetail = "Windows 事件 $TriggerEventId"
     }
 
     $mutex = [System.Threading.Mutex]::new($false, $CheckMutexName)
     $lockAcquired = $false
+    # 登录和联网可能同时触发。保留事件检查，例行检查仍可跳过。
+    $waitForCheck = if ($triggerReason) { [TimeSpan]::FromMinutes(1) } else { [TimeSpan]::Zero }
 
     try {
         try {
-            $lockAcquired = $mutex.WaitOne(0)
+            $lockAcquired = $mutex.WaitOne($waitForCheck)
         } catch [System.Threading.AbandonedMutexException] {
             # 上一次进程异常退出后，Windows 会把互斥体标记为 abandoned；
             # 当前进程已获得所有权，可以安全继续。
@@ -614,48 +669,16 @@ function Invoke-Check {
 
         if (-not $lockAcquired) {
             $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-            Write-Host "[$timestamp] 上一次 check 仍在运行，跳过本次。"
+            $source = if ($triggerReason) { " [$triggerReason]" } else { '' }
+            Write-Host "[$timestamp]$source 上一次 check 仍在运行，跳过本次。"
             return
         }
-
-        # 注册代码页编码提供程序（PowerShell 7 / .NET Core 需要，才能使用 GBK）
-        try {
-            [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
-        } catch { }
-        $gbk = $null
-        try { $gbk = [System.Text.Encoding]::GetEncoding(936) } catch { }
-
-        $online = $false
-        try {
-            Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
-            # UseProxy=$false：状态检测同样须直连，避免代理返回非门户页面导致误判
-            $handler = New-Object System.Net.Http.HttpClientHandler
-            $handler.UseProxy = $false
-            $client = New-Object System.Net.Http.HttpClient($handler)
-            $client.Timeout = [TimeSpan]::FromSeconds(8)
-            try {
-                $bytes = $client.GetByteArrayAsync($StatusUrl).GetAwaiter().GetResult()
-            } finally {
-                $client.Dispose()
-                $handler.Dispose()
-            }
-            $page = if ($gbk) { $gbk.GetString($bytes) } else { [System.Text.Encoding]::UTF8.GetString($bytes) }
-            if ($page -like '*注销页*') { $online = $true }
-        } catch {
-            $online = $false
+        # 必须先持有互斥锁，再打开共享日志。Windows PowerShell 的追加重定向会独占写入。
+        if ($LogFile) {
+            Invoke-CampusCheck $triggerReason $triggerDetail *>> $LogFile
+        } else {
+            Invoke-CampusCheck $triggerReason $triggerDetail
         }
-
-        if ($online) {
-            if ($triggerReason) {
-                $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-                Write-Host "[$timestamp] [$triggerReason] 校园网会话在线。"
-            }
-            return
-        }
-
-        $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-        Write-Host "[$timestamp] 未检测到`"注销页`"，开始重新登录。"
-        Invoke-Login
     } finally {
         if ($lockAcquired) {
             try { $mutex.ReleaseMutex() } catch { }
@@ -684,7 +707,9 @@ internal static class GuetDrcomLauncher
             "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{0}\" check -ConfigFile \"{1}\" -LogFile \"{2}\"",
             args[1], args[2], args[3]);
         int eventId;
-        if (args.Length == 5 && int.TryParse(args[4], out eventId) && eventId > 0)
+        if (args.Length == 5 && args[4] == "logon")
+            arguments += " -LogonCheck";
+        else if (args.Length == 5 && int.TryParse(args[4], out eventId) && eventId > 0)
             arguments += " -TriggerEventId " + eventId.ToString(CultureInfo.InvariantCulture);
 
         var startInfo = new ProcessStartInfo
@@ -778,7 +803,7 @@ function Invoke-Auto {
         Fail "无法创建无窗口启动器：$($_.Exception.Message)"
     }
 
-    $taskArgs = '"{0}" "{1}" "{2}" "{3}" "$(GuetTriggerEventId)"' -f $psExe, $ScriptPath, $configPath, $logPath
+    $taskArgs = '"{0}" "{1}" "{2}" "{3}"' -f $psExe, $ScriptPath, $configPath, $logPath
     # Power-Troubleshooter 1 表示系统恢复，Kernel-Power 507 表示退出现代待机，
     # NetworkProfile 10000 表示已连接到网络。三种事件都运行同一个 check。
     $wakeSubscription = @'
@@ -798,7 +823,13 @@ function Invoke-Auto {
 '@
 
     try {
-        $action = New-ScheduledTaskAction -Execute $launcher -Argument $taskArgs -WorkingDirectory $ScriptDir
+        $action = New-ScheduledTaskAction -Execute $launcher -Argument ($taskArgs + ' "$(GuetTriggerEventId)"') -WorkingDirectory $ScriptDir
+        # 同一任务的所有触发器共用操作。登录任务单独传参，让日志能标出来源。
+        $logonAction = New-ScheduledTaskAction -Execute $launcher -Argument ($taskArgs + ' logon') -WorkingDirectory $ScriptDir
+        $windowsUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $networkReadyDelay = 'PT10S' # 给网卡和路由留出恢复时间。
+        $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $windowsUser
+        $logonTrigger.Delay = $networkReadyDelay
         # RepetitionDuration 用 10 年的长跨度；MaxValue 在部分 Windows 上会报参数越界。
         $timerTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
             -RepetitionInterval (New-TimeSpan -Minutes 1) `
@@ -815,30 +846,47 @@ function Invoke-Auto {
             $triggers += New-CimInstance -CimClass $eventTriggerClass -ClientOnly -Property @{
                 Enabled = $true
                 Subscription = $subscription
-                Delay = 'PT10S' # 给网卡和路由留出恢复时间。
+                Delay = $networkReadyDelay
                 ValueQueries = [Microsoft.Management.Infrastructure.CimInstance[]]@($eventIdQuery)
             }
         }
         # 唤醒后的联网和定时检查可能重叠，依次执行以保留事件来源。
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -StartWhenAvailable -MultipleInstances Queue -WakeToRun:$false
-        $principal = New-ScheduledTaskPrincipal `
-            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
-            -LogonType Interactive -RunLevel Limited
+        $principal = New-ScheduledTaskPrincipal -UserId $windowsUser -LogonType Interactive -RunLevel Limited
 
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers `
+        $previousLogonXml = if (Get-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+            Export-ScheduledTask -TaskName $LogonTaskName -TaskPath '\'
+        }
+        Register-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' -Action $logonAction -Trigger $logonTrigger `
             -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+        try {
+            Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action -Trigger $triggers `
+                -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+        } catch {
+            $registrationError = $_
+            try {
+                if ($previousLogonXml) {
+                    Register-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' -Xml $previousLogonXml -Force | Out-Null
+                } else {
+                    Unregister-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' -Confirm:$false
+                }
+            } catch {
+                Write-Warn "恢复登录任务失败：$($_.Exception.Message)"
+            }
+            throw $registrationError
+        }
     } catch {
         Fail "注册计划任务失败（如为权限问题，请以管理员身份运行 PowerShell 重试）：$($_.Exception.Message)"
     }
 
     Write-Header '自动重连'
-    Write-Success '计划任务已启用，唤醒或联网后约 10 秒检查，并每分钟检查一次'
-    Write-Value '任务名称' $TaskName
+    Write-Success '计划任务已启用，Windows 登录、唤醒或联网后约 10 秒检查，并每分钟检查一次'
+    Write-Value '任务名称' "$TaskName, $LogonTaskName"
     Write-Value '配置文件' $configPath
     Write-Value '日志文件' $logPath
     Write-Value '运行方式' '无窗口后台运行'
-    Write-Value '查看任务' "Get-ScheduledTask -TaskName $TaskName"
+    Write-Value '查看任务' "Get-ScheduledTask -TaskName $TaskName, $LogonTaskName"
 }
 
 function Invoke-Disable {
@@ -846,17 +894,20 @@ function Invoke-Disable {
         Fail '找不到计划任务相关命令（ScheduledTasks 模块）'
     }
 
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if (-not $task) {
+    $tasks = @(Get-ScheduledTask -TaskName $TaskName, $LogonTaskName -TaskPath '\' -ErrorAction SilentlyContinue)
+    if ($tasks.Count -eq 0) {
         Write-Warn '自动重连任务尚未启用，无需移除'
         return
     }
 
-    try {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
-    } catch {
-        Fail "移除计划任务失败：$($_.Exception.Message)"
+    $removalErrors = foreach ($task in $tasks) {
+        try {
+            Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
+        } catch {
+            "$($task.TaskName) - $($_.Exception.Message)"
+        }
     }
+    if ($removalErrors) { Fail "移除计划任务失败：$($removalErrors -join '；')" }
 
     $launchers = Get-ChildItem -LiteralPath $ScriptDir -Filter 'guet_drcom_hidden*' -File |
         Where-Object { $_.Name -eq 'guet_drcom_hidden.vbs' -or $_.Name -match '^guet_drcom_hidden_[a-f0-9]{16}\.exe$' }
@@ -889,7 +940,7 @@ function Invoke-Main {
         'logout'  { Assert-NoExtraArgs 'logout';  Invoke-Logout }
         'auto'    { Assert-NoExtraArgs 'auto';    Invoke-Auto }
         'disable' { Assert-NoExtraArgs 'disable'; Invoke-Disable }
-        'check'   { Assert-NoExtraArgs 'check';   Invoke-Check }
+        'check'   { Invoke-Check }
         'help'    { Show-Usage }
         default   { Show-Usage; exit 2 }
     }
@@ -897,12 +948,15 @@ function Invoke-Main {
 
 Initialize-Console
 
-if ([string]::IsNullOrEmpty($LogFile)) {
-    Invoke-Main
-} else {
+if ($LogFile) {
     # PowerShell 5.1 的 *>> 同时捕获成功、错误、警告和 Write-Host 信息流。
     # 重定向底层是 Out-File，PS 5.1 默认写 UTF-16LE；统一为 UTF-8，
     # 避免与 pwsh 7（默认 UTF-8）混用时同一日志文件出现两种编码。
     $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'
+}
+
+if ($LogFile -and $Command -ne 'check') {
     & { Invoke-Main } *>> $LogFile
+} else {
+    Invoke-Main
 }

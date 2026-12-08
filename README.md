@@ -5,7 +5,7 @@
 **`main` 是默认分支**：适合脚本运行在电脑上，并由这台电脑自身作为校园网认证终端的场景。
 
 - **`guet_drcom.sh`** — macOS / Linux（Bash），使用 crontab 保活。
-- **`guet_drcom.ps1`** — Windows（PowerShell），使用计划任务保活。
+- **`guet_drcom.ps1`** — Windows（PowerShell），支持开机登录后无窗自启动，通过计划任务自动重连。
 - **`guet_drcom.bat`** — Windows 启动器，双击即可使用菜单。
 
 macOS/Linux 与 Windows 版本采用相同的 Dr.COM 认证流程，按平台选择即可。
@@ -86,10 +86,11 @@ powershell -ExecutionPolicy Bypass -File .\guet_drcom.ps1 auto
 已有配置时，在脚本目录运行 `.\guet_drcom.bat auto` 即可更新原有计划任务，继续使用现有账号配置。
 
 - **后台无窗运行。** `auto` 使用系统自带的 .NET Framework 编译器生成启动器。任务计划程序运行启动器，由它通过 `CREATE_NO_WINDOW` 创建 PowerShell 进程。支持 Windows PowerShell 5.1 和 PowerShell 7，无需 VBScript。
-- **唤醒或联网后检查。** Windows 从睡眠（包括现代待机）恢复或连接到网络后，任务等待约 10 秒再执行 `check`。每分钟的检查继续兜底。任务在当前用户登录期间运行，`WakeToRun` 已关闭，电脑睡眠时不会被这项任务主动唤醒。
-- **按触发来源记录日志。** 默认日志 `guet_drcom.log` 使用 `[睡眠唤醒]` 和 `[网络恢复]` 标记事件触发的检查，并记录 Windows 事件 ID 和检查结果。多个触发会排队执行，同一事件也可能留下多次检查记录。每分钟的例行检查在会话在线时保持静默。
+- **开机自启动。** 开机后登录启用 `auto` 时使用的 Windows 账号，约 10 秒后自动执行 `check`。任务使用该用户的登录会话读取 DPAPI 加密的校园网密码。
+- **唤醒或联网后检查。** Windows 从睡眠（包括现代待机）恢复或连接到网络后，任务等待约 10 秒再执行 `check`。每分钟的检查继续兜底。`WakeToRun` 已关闭，电脑睡眠时不会被这项任务主动唤醒。
+- **按触发来源记录日志。** 默认日志 `guet_drcom.log` 使用 `[开机自启动]`、`[睡眠唤醒]` 和 `[网络恢复]` 标记检查及结果。唤醒和联网日志还会记录 Windows 事件 ID。多个触发会排队执行，同一事件也可能留下多次检查记录。每分钟的例行检查在会话在线时保持静默。
 
-已在 Windows 实机验证 S3 睡眠唤醒和以太网断开后恢复，两种情况均写入日志并确认校园网会话在线。
+已在 Windows 实机验证重启后登录、S3 睡眠唤醒和以太网断开后恢复。三种情况均自动完成检查，并在日志中确认校园网会话在线。
 
 ---
 
@@ -100,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File .\guet_drcom.ps1 auto
 | `init` | 交互式录入学号、密码、运营商，生成配置文件 |
 | `login` | 注销旧会话后重新登录 |
 | `logout` | 单独注销 |
-| `auto` | 启用每分钟检测与自动重连，Windows 还会在唤醒和联网后检查 |
+| `auto` | 启用每分钟检测与自动重连，Windows 还会在登录、唤醒和联网后检查 |
 | `disable` | 移除自动重连任务 |
 | `check` | 检测是否在线，掉线则自动登录（供定时任务调用） |
 | `help` | 显示帮助与当前状态 |
